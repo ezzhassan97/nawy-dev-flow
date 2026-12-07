@@ -3,14 +3,16 @@
 // Claude sessions never switch each other's branches. Settings: dev-flow.json in the workspace (this script's
 // folder's parent). /dev-setup copies this file into <workspace>/scripts/; Mac or Linux, Node 18+, no packages.
 //
-//   node scripts/dev-flow.mjs start <folder> <branch>  make or reuse .worktrees/<folder>-<repo> on <branch>
-//                                                    (a new branch starts from the latest origin/<base>)
+//   node scripts/dev-flow.mjs start <folder> <branch>  end finished copies, then make or reuse .worktrees/<folder>-<repo>
+//                                                    on <branch> (a new branch starts from the latest origin/<base>)
+//   node scripts/dev-flow.mjs add <folder> <repo>      add an onDemand repo's copy (e.g. where migrations live) to <folder>
 //   node scripts/dev-flow.mjs end <folder>             remove them; refuses with unsaved or unpushed work; the branch stays
+//   node scripts/dev-flow.mjs prune                    end every copy whose PRs are all merged, with nothing unsaved or running
 //   node scripts/dev-flow.mjs uat-start <name>         read-only copies .worktrees/uat-<name>-<repo> at the latest UAT branch
 //   node scripts/dev-flow.mjs uat-end <name>           remove them; refuses if any file in them changed
 //   node scripts/dev-flow.mjs list                     every copy, its branch, ports and state
-//   node scripts/dev-flow.mjs tunnels                  (re)start the SSH tunnels in dev-flow.json
-//   node scripts/dev-flow.mjs doctor                   check tools, clones, .env files and tunnels
+//   node scripts/dev-flow.mjs tunnels                  (re)start the SSH tunnels in dev-flow.json (VPN fallback)
+//   node scripts/dev-flow.mjs doctor                   check tools, clones, .env files, tunnels and the local database
 //   node scripts/dev-flow.mjs sql "<query>"            read data for a UAT check (dev-flow.json "db", main clone's .env)
 import {execFileSync, spawn} from 'node:child_process';
 import {copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
@@ -49,11 +51,14 @@ const listening = (port) => {
 		return false;
 	}
 };
+const baseOf = (repo) => repo.base ?? branches.base;
 const clone = (repo) => join(ROOT, repo.clone);
 const copy = (folder, repo) => join(WT, `${folder}-${repo.name}`);
 const portsFile = (folder) => join(WT, `${folder}.ports.json`);
 const readJson = (file, fallback) => (existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : fallback);
 const kebab = (s, what) => /^[a-z0-9][a-z0-9-]*$/.test(s) || die(`${what} must be kebab-case, e.g. new-filters`);
+// The repos a folder uses: every repo, plus an onDemand one only once `add` made its copy.
+const live = (folder) => cfg.repos.filter((r) => !r.onDemand || existsSync(copy(folder, r)));
 
 function parseEnv(file) {
 	const env = {};
@@ -82,12 +87,59 @@ function tunnels() {
 			continue;
 		}
 		spawn('ssh', ['-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=3', '-o', 'BatchMode=yes', '-o', 'ExitOnForwardFailure=yes', '-N', t.via, '-L', `${t.port}:${t.to}`], {detached: true, stdio: 'ignore'}).unref();
-		let up = false;
-		for (let i = 0; i < 15 && !up; i++) {
-			sh('sleep', ['1']);
-			up = listening(t.port);
+		const wait = (s) => {
+			for (let i = 0; i < s && !listening(t.port); i++) sh('sleep', ['1']);
+			return listening(t.port);
+		};
+		if (wait(15)) {
+			console.log(`  tunnel ${t.port} (${t.name}): started`);
+			continue;
 		}
-		console.log(`  tunnel ${t.port} (${t.name}): ${up ? 'started' : 'FAILED — check the network, VPN or SSH key (/dev-setup, Tunnels)'}`);
+		// Bastion unreachable → straight to the database through the VPN, when the VPN routes its host. Checks the
+		// route only, never a connection. "vpn": false in the tunnel turns this off.
+		if (t.vpn !== false && viaVpn(t.to.split(':')[0])) {
+			spawn(process.execPath, [fileURLToPath(import.meta.url), 'forward', String(t.port), t.to], {detached: true, stdio: 'ignore'}).unref();
+			if (wait(5)) {
+				console.log(`  tunnel ${t.port} (${t.name}): up via VPN`);
+				continue;
+			}
+		}
+		console.log(`  tunnel ${t.port} (${t.name}): FAILED — connect the VPN, or check the network or SSH key (/dev-setup, Tunnels)`);
+	}
+}
+
+// macOS: does the route to this host go through a VPN interface (utun)? Never opens a connection.
+function viaVpn(host) {
+	try {
+		const ip = sh('dscacheutil', ['-q', 'host', '-a', 'name', host]).match(/ip_address: (\S+)/)?.[1];
+		return !!ip && /interface: utun/.test(sh('route', ['-n', 'get', ip]));
+	} catch {
+		return false;
+	}
+}
+
+// The VPN fallback: a plain TCP pipe from the tunnel's local port to host:port, so .env files keep the same port.
+async function forward(port, target) {
+	const net = await import('node:net');
+	const [host, targetPort] = target.split(':');
+	net.createServer((client) => {
+		const db = net.connect(Number(targetPort), host);
+		client.pipe(db).pipe(client);
+		client.on('error', () => db.destroy());
+		db.on('error', () => client.destroy());
+	}).listen(Number(port), '127.0.0.1');
+}
+
+// What the backend needs before it starts: the local database, and the guards from /dev-setup (e.g. holding the
+// scheduled jobs' locks so a local backend never runs them against shared data).
+function guards() {
+	if (cfg.localDb) console.log(`  local database (${cfg.localDb.name ?? cfg.localDb.port}): ${listening(cfg.localDb.port) ? 'up' : `not running — ${cfg.localDb.start ?? 'start it'}`}`);
+	for (const g of cfg.startGuards ?? []) {
+		try {
+			console.log(`  ${g.name}: ${sh('sh', ['-c', g.run], {cwd: ROOT}).split('\n').at(-1) || 'ok'}`);
+		} catch (e) {
+			console.log(`  ${g.name}: FAILED — ${(e.stderr || e.message).trim().split('\n').at(-1)}; don't start the backend until it passes`);
+		}
 	}
 }
 
@@ -133,10 +185,28 @@ function addCopy(folder, repo, branch) {
 		git(c, 'worktree', 'add', '-q', '--track', '-b', branch, wt, `origin/${branch}`);
 		how = 'branch from GitHub';
 	} else {
-		git(c, 'worktree', 'add', '-q', '--no-track', '-b', branch, wt, `origin/${branches.base}`);
-		how = `new branch from the latest ${branches.base}`;
+		git(c, 'worktree', 'add', '-q', '--no-track', '-b', branch, wt, `origin/${baseOf(repo)}`);
+		how = `new branch from the latest ${baseOf(repo)}`;
 	}
 	console.log(`  ${repo.name}: .worktrees/${folder}-${repo.name} — ${how}`);
+}
+
+// Copies a repo's env file into its copy, with the copy's ports filled in.
+function copyEnv(folder, r, ports) {
+	const envName = r.envFile ?? '.env';
+	const from = join(clone(r), envName);
+	if (!existsSync(from)) return console.log(`  ${r.name}: no ${envName} in ${r.clone} — ask your tech lead for it, then /dev-start again`);
+	const to = join(copy(folder, r), envName);
+	copyFileSync(from, to);
+	for (const [key, template] of Object.entries(r.env ?? {})) setEnv(to, key, fill(template, ports, r.name));
+}
+
+function install(folder, r) {
+	// ponytail: a full install per copy (minutes, disk); sharing the main clone's node_modules needs per-tool cache fixes
+	if (r.install && !existsSync(join(copy(folder, r), 'node_modules'))) {
+		console.log(`  ${r.name}: installing (${r.install}) …`);
+		execFileSync('sh', ['-c', r.install], {cwd: copy(folder, r), stdio: ['ignore', 'ignore', 'inherit']});
+	}
 }
 
 function start(folder, branch) {
@@ -144,57 +214,62 @@ function start(folder, branch) {
 	if (folder.startsWith('uat-')) die('folders named uat-… are the read-only UAT copies — pick another name');
 	if (!/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(branch)) die(`not a valid branch name: ${branch}`);
 	mkdirSync(WT, {recursive: true});
-	for (const r of cfg.repos) addCopy(folder, r, branch);
+	console.log('  finished copies:');
+	prune(folder); // frees the ports of merged work before a set is picked
+	const repos = live(folder);
+	for (const r of repos) addCopy(folder, r, branch);
 
 	let ports = readJson(portsFile(folder), null);
 	if (!ports) {
 		ports = freePorts();
-		for (const r of cfg.repos) {
-			const envName = r.envFile ?? '.env';
-			const from = join(clone(r), envName);
-			const to = join(copy(folder, r), envName);
-			if (!existsSync(from)) {
-				console.log(`  ${r.name}: no ${envName} in ${r.clone} — ask your tech lead for it, then /dev-start again`);
-				continue;
-			}
-			copyFileSync(from, to);
-			for (const [key, template] of Object.entries(r.env ?? {})) setEnv(to, key, fill(template, ports, r.name));
-		}
+		for (const r of repos) copyEnv(folder, r, ports);
 		writeFileSync(portsFile(folder), JSON.stringify(ports, null, 2) + '\n');
 	}
-	for (const r of cfg.repos) {
-		// ponytail: a full install per copy (minutes, disk); sharing the main clone's node_modules needs per-tool cache fixes
-		if (r.install && !existsSync(join(copy(folder, r), 'node_modules'))) {
-			console.log(`  ${r.name}: installing (${r.install}) …`);
-			execFileSync('sh', ['-c', r.install], {cwd: copy(folder, r), stdio: ['ignore', 'ignore', 'inherit']});
-		}
-	}
+	for (const r of repos) install(folder, r);
 	launchEntries(folder, ports);
 	tunnels();
-	for (const r of cfg.repos.filter((r) => r.start)) {
+	guards();
+	for (const r of repos.filter((r) => r.start)) {
 		const where = r.preview ? `preview button "${folder}-${r.name}"` : `cd .worktrees/${folder}-${r.name} && ${fill(r.start, ports, r.name)}`;
 		console.log(`  ${r.name}: http://localhost:${ports[r.name]} — ${where}`);
 	}
-	console.log(`✓ ready: ${branch} in ${cfg.repos.map((r) => `.worktrees/${folder}-${r.name}`).join(', ')}`);
+	console.log(`✓ ready: ${branch} in ${repos.map((r) => `.worktrees/${folder}-${r.name}`).join(', ')}`);
 }
 
-// Stops every process running inside a copy (dev servers, watchers).
-function stopProcesses(dir) {
+// An onDemand repo (e.g. the one that owns the database migrations) joins a folder only when the work needs it.
+function add(folder, name) {
+	const r = cfg.repos.find((r) => r.name === name) ?? die(`no repo named ${name} in dev-flow.json`);
+	const ports = readJson(portsFile(folder), null) ?? die(`no copies named ${folder} — /dev-start it first`);
+	const other = cfg.repos.find((o) => o !== r && existsSync(copy(folder, o))) ?? die(`no copies named ${folder}`);
+	addCopy(folder, r, git(copy(folder, other), 'branch', '--show-current'));
+	if (!existsSync(join(copy(folder, r), r.envFile ?? '.env'))) copyEnv(folder, r, ports);
+	install(folder, r);
+	console.log(`✓ added .worktrees/${folder}-${r.name}`);
+}
+
+// Every process whose working folder is inside dir (dev servers, watchers).
+function pidsIn(dir) {
 	let out = '';
 	try {
 		out = sh('lsof', ['-a', '-d', 'cwd', '-Fpn']);
 	} catch (e) {
 		out = e.stdout ?? '';
 	}
+	const pids = [];
 	let pid;
 	for (const line of out.split('\n')) {
 		if (line[0] === 'p') pid = Number(line.slice(1));
-		else if (line[0] === 'n' && line.slice(1).startsWith(dir) && pid !== process.pid) {
-			try {
-				process.kill(pid);
-			} catch {}
-		}
+		else if (line[0] === 'n' && line.slice(1).startsWith(dir) && pid !== process.pid) pids.push(pid);
 	}
+	return pids;
+}
+
+// How many of a copy's commits are not on GitHub (its own branch there, else the base).
+function aheadOf(wt, r) {
+	const branch = git(wt, 'branch', '--show-current');
+	tryGit(wt, 'fetch', '-q', 'origin');
+	const base = tryGit(wt, 'rev-parse', '-q', '--verify', `origin/${branch}`) ? `origin/${branch}` : `origin/${baseOf(r)}`;
+	return Number(git(wt, 'rev-list', '--count', `${base}..HEAD`));
 }
 
 function end(folder) {
@@ -205,16 +280,17 @@ function end(folder) {
 		// check them all before touching any
 		const wt = copy(folder, r);
 		if (git(wt, 'status', '--porcelain')) die(`${r.name} has unsaved changes — commit them first`);
-		const branch = git(wt, 'branch', '--show-current');
-		git(wt, 'fetch', '-q', 'origin');
-		const base = tryGit(wt, 'rev-parse', '-q', '--verify', `origin/${branch}`) ? `origin/${branch}` : `origin/${branches.base}`;
-		const ahead = Number(git(wt, 'rev-list', '--count', `${base}..HEAD`));
+		const ahead = aheadOf(wt, r);
 		if (ahead) die(`${r.name} has ${ahead} commit(s) not on GitHub — push first`);
 	}
 	for (const r of present) {
 		const wt = copy(folder, r);
 		const branch = git(wt, 'branch', '--show-current');
-		stopProcesses(wt);
+		for (const pid of pidsIn(wt)) {
+			try {
+				process.kill(pid);
+			} catch {}
+		}
 		git(clone(r), 'worktree', 'remove', '--force', wt); // --force: untracked .env and node_modules only, checked clean above
 		console.log(`  ${r.name}: .worktrees/${folder}-${r.name} removed, branch ${branch} kept`);
 	}
@@ -223,12 +299,53 @@ function end(folder) {
 	console.log(`✓ ended ${folder}`);
 }
 
+// Ends each copy whose work is finished (every PR merged, nothing unsaved, unpushed or running); every other copy
+// stays, with the reason. Never ends <skip> (the one starting) or the UAT copies.
+function prune(skip) {
+	const env = {...process.env};
+	if (!env.GH_TOKEN && cfg.github?.account) env.GH_TOKEN = tryGh(['auth', 'token', '--user', cfg.github.account], process.env) ?? '';
+	const folders = new Set();
+	for (const dir of existsSync(WT) ? readdirSync(WT) : []) {
+		const r = cfg.repos.find((r) => dir.endsWith(`-${r.name}`));
+		if (r) folders.add(dir.slice(0, -r.name.length - 1));
+	}
+	for (const folder of [...folders].sort()) {
+		if (folder === skip || folder.startsWith('uat-')) continue;
+		let why = '';
+		for (const r of cfg.repos.filter((r) => existsSync(copy(folder, r)))) {
+			if (why) break;
+			const wt = copy(folder, r);
+			const branch = git(wt, 'branch', '--show-current');
+			let n;
+			if (git(wt, 'status', '--porcelain')) why = `${r.name} has unsaved changes`;
+			else if (pidsIn(wt).length) why = `${r.name} is running`;
+			else if ((n = aheadOf(wt, r))) why = `${r.name} has ${n} commit(s) only on this computer`;
+			else {
+				const states = tryGh(['pr', 'list', '--repo', r.github, '--head', branch, '--state', 'all', '--json', 'state', '-q', '[.[].state] | unique | join(",")'], env);
+				if (states === null) why = `could not read ${r.name}'s PRs`;
+				else if (!states) why = `${r.name} has no PR`;
+				else if (states.includes('OPEN')) why = `${r.name} PR still open`;
+				else if (!states.includes('MERGED')) why = `${r.name} PRs closed without merging`;
+			}
+		}
+		if (why) console.log(`  kept ${folder}: ${why}`);
+		else end(folder);
+	}
+}
+const tryGh = (args, env) => {
+	try {
+		return sh('gh', args, {env});
+	} catch {
+		return null;
+	}
+};
+
 // UAT tests the deployed environment in the browser; these copies are only for reading its code. Detached from any
 // branch, so there is nothing to commit or push; .claude/settings.json (written by /dev-setup) blocks edits in them.
 function uatStart(name) {
 	kebab(name, 'name');
 	mkdirSync(WT, {recursive: true});
-	for (const r of cfg.repos) {
+	for (const r of cfg.repos.filter((r) => !r.onDemand)) {
 		const wt = copy(`uat-${name}`, r);
 		git(clone(r), 'fetch', '-q', 'origin', branches.uat);
 		if (existsSync(wt)) {
@@ -296,6 +413,7 @@ function doctor() {
 	}
 	if (cfg.tunnels?.length) check(['id_ed25519.pub', 'id_rsa.pub'].some((k) => existsSync(join(process.env.HOME, '.ssh', k))), 'an SSH key (~/.ssh)', 'ssh-keygen -t ed25519, then have the public key added to the bastion');
 	for (const t of cfg.tunnels ?? []) check(listening(t.port), `tunnel ${t.port} (${t.name})`, 'node scripts/dev-flow.mjs tunnels');
+	if (cfg.localDb) check(listening(cfg.localDb.port), `local database (${cfg.localDb.name ?? cfg.localDb.port})`, cfg.localDb.start ?? 'start it');
 	console.log(bad ? `✗ ${bad} to fix` : '✓ all good');
 }
 
@@ -324,12 +442,15 @@ const [cmd, a, b] = process.argv.slice(2);
 const need = (n, usage) => process.argv.length - 3 >= n || die(`usage: node scripts/dev-flow.mjs ${usage}`);
 switch (cmd) {
 	case 'start': need(2, 'start <folder> <branch>'); start(a, b); break;
+	case 'add': need(2, 'add <folder> <repo>'); add(a, b); break;
 	case 'end': need(1, 'end <folder>'); end(a); break;
+	case 'prune': prune(null); break;
 	case 'uat-start': need(1, 'uat-start <name>'); uatStart(a); break;
 	case 'uat-end': need(1, 'uat-end <name>'); uatEnd(a); break;
 	case 'list': list(); break;
 	case 'tunnels': tunnels(); break;
+	case 'forward': need(2, 'forward <local port> <host:port>'); await forward(a, b); break;
 	case 'doctor': doctor(); break;
 	case 'sql': need(1, 'sql "<query>"'); await sql(a); break;
-	default: console.log(readFileSync(fileURLToPath(import.meta.url), 'utf8').split("\n").slice(1, 14).join('\n')); process.exit(1);
+	default: console.log(readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 16).join('\n')); process.exit(1);
 }

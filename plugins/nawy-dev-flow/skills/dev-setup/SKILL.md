@@ -11,8 +11,8 @@ do every check yourself, ask only what you can't find out, one batch of question
 the chat as you go (✓ done, → now, – skipped).
 
 Open with what they'll get and the steps:
-1. workspace, 2. tools, 3. GitHub, 4. repos, 5. branches, 6. Jira, 7. reviewer, 8. tunnels and data, 9. staging for
-UAT, 10. rules, 11. test run.
+1. workspace, 2. tools, 3. GitHub, 4. repos, 5. branches, 6. Jira, 7. reviewer, 8. tunnels and data, 8b. schema
+changes, 9. staging for UAT, 10. rules, 11. test run.
 
 **Already set up?** `~/.nawy-dev-flow` names a workspace with a `dev-flow.json` → this is a change: show the current
 settings as a short table, ask what to change, change only that (the format: `references/config.md`), then rerun
@@ -81,6 +81,8 @@ Look first (`git -C <clone> branch -r`, the default branch, recent merged PRs' b
 - **pr**: where PRs go (often `staging` or `develop`; the most common base of merged PRs);
 - **uat**: what the staging app is deployed from (usually the same as pr); and its deploy workflow per repo, if any
   (`gh workflow list --repo <repo>`) → `deployWorkflow`;
+- **per repo**: check each repo's merged-PR bases on their own; a repo whose PRs go elsewhere (a mobile app into
+  `main`, a backend into `test`) gets its own `pr` (and `base` if new work starts elsewhere) in `repos[]`;
 - **protected**: never pushed to directly (main, staging, prod, …);
 - **naming**: `{KEY}-{n}-{Title-Words}`, e.g. `CRM-412-New-Filters` (check recent branch names; match the team's).
 
@@ -94,6 +96,8 @@ Look first (`git -C <clone> branch -r`, the default branch, recent merged PRs' b
    `start` (work picked up), `review` (PR opened), `uat` (waiting for product testing, one or more), `passed` and
    `returned`. Show a small table, confirm.
 5. A Code Reviewer field: look at a recent story's fields for one named like "Code Reviewer"; save its id or null.
+6. The Development field (branches and PRs that GitHub for Jira links): a recent story with a merged PR shows it;
+   save its id as `jira.developmentField`, or null.
 
 ## 7. Reviewer
 
@@ -120,11 +124,25 @@ check the backend's `.env` key names for a database host (`DB_HOST…`, `MONGO�
 4. **Never check a tunnel by connecting through it** (`nc`, a database client that doesn't log in): many databases
    count each as a failed login and block the bastion. Only the local listener: `lsof -iTCP:<port> -sTCP:LISTEN`. The
    script does exactly that.
+   The bastion down but the database reachable through the company VPN: the script falls back to forwarding the same
+   local port through the VPN by itself (`"vpn": false` on a tunnel turns that off).
 5. Background jobs: does the backend run scheduled jobs (`@Cron`, `node-cron`, `bull`, `agenda`) that would act on
    shared staging data when started locally? If you find any, tell them and ask the tech lead how to keep them off
-   locally (an env flag, a lock); put the answer in `rules`.
-6. For UAT data checks (optional): if the backend uses `mysql2` or `pg`, save `db` with the backend's `.env` key names
+   locally (an env flag, a lock). An env flag → `repos[].env`; a command that holds the locks → `startGuards` (it runs
+   at every /dev-start); otherwise a sentence in `rules`.
+6. A local database: does the team keep a copy of the database on their own computers (a local MySQL or Postgres)?
+   Then new copies use it by default and staging only on purpose: save `localDb` (port, how to start it) and point the
+   backend's DB keys at it in `repos[].env` (key names and local, non-secret values only).
+7. For UAT data checks (optional): if the backend uses `mysql2` or `pg`, save `db` with the backend's `.env` key names
    (never values) so `node scripts/dev-flow.mjs sql "SELECT …"` can read staging data.
+
+## 8b. Schema changes (optional)
+
+Find where migrations live (`migrations/` folders, an ORM's migration scripts in `package.json`), often in a repo of
+their own that owns the database. Found → `migrations`: that repo (add it to `repos` with `"onDemand": true` when only
+some work needs it), its folder, the commands that apply and undo them, run against the **local** database only, and
+who reviews such a PR. None, or no local database → leave `migrations` out: a schema change then stops the work and
+goes to the tech lead.
 
 ## 9. Staging for UAT
 
@@ -172,6 +190,7 @@ Short:
   - `/dev-end <folder>`: checks, completes the story, pushes, opens the PRs, tells the reviewer;
   - `/uat-start [CRM-n …]`: tests stories on staging against their requirements, files the bugs you approve;
   - `/uat-end`: moves the tested stories on and cleans up;
+  - `/dev-health [repo]`: a read-only health report: architecture, likely bugs, refactors and dead code;
   - `/dev-setup`: again any time to change a setting.
 - **where things are**: the workspace path, `dev-flow.json` (all settings), `CLAUDE.md` (the rules sessions follow);
 - **what they still owe**: anything waiting on the tech lead (`.env`, bastion access, Jira field).

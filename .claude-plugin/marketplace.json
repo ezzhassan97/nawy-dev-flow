@@ -7,7 +7,7 @@
       "name": "nawy-dev-flow",
       "source": "./plugins/nawy-dev-flow",
       "description": "Setup, start and end a piece of work (story, branch, own copy of the repos, PRs, reviewer), and UAT on staging.",
-      "version": "1.0.0"
+      "version": "1.1.0"
     }
   ]
 }
